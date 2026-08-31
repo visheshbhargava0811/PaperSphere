@@ -12,6 +12,15 @@ required**.
 
 ---
 
+## 🎬 Demo
+
+![PaperSphere demo — ask a question and get ranked papers with summaries](images/demo.gif)
+
+*Ask a natural-language question → PaperSphere ranks arXiv papers by semantic
+similarity and summarizes each match.*
+
+---
+
 ## ✨ Features
 
 - **Semantic search** — understands a natural-language query and ranks ~50k arXiv
