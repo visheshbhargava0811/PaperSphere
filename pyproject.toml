@@ -1,7 +1,7 @@
 [project]
 name = "papersphere"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.2.0"
+description = "Semantic arXiv paper search with BERT embeddings, a BART research chatbot, and an LLM summarization tool"
 readme = "README.md"
 authors = [
     { name = "Vishesh Bhargava", email = "vishub0811@gmail.com" }
@@ -10,13 +10,22 @@ requires-python = ">=3.13"
 dependencies = [
     "streamlit>=1.40",
     "pandas>=2.2",
+    "pyarrow>=17",
     "numpy>=1.26",
-    "scikit-learn>=1.5",
-    "nltk>=3.9",
+    "scikit-learn>=1.5",            # TF-IDF baseline in evaluate.py
     "plotly>=5.24",
-    "transformers>=4.44,<5",  # 5.x removed the `summarization` pipeline task
     "torch>=2.6",
+    "transformers>=4.44,<5",        # 5.x removed the `summarization` pipeline task
+    "sentence-transformers>=3.0",
+    "faiss-cpu>=1.9",
+    "huggingface-hub>=0.24",
+    "pypdf>=5.0",
+    "requests>=2.32",
+    "kagglehub>=0.3",
 ]
+
+[dependency-groups]
+dev = ["pytest>=8"]
 
 [project.scripts]
 papersphere = "papersphere:main"
@@ -24,3 +33,7 @@ papersphere = "papersphere:main"
 [build-system]
 requires = ["uv_build>=0.12.3,<0.13.0"]
 build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]

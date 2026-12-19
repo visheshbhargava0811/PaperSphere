@@ -1,79 +1,53 @@
-import os
 import pandas as pd
-import streamlit as st
 import plotly.express as px
+import streamlit as st
 
-DATA_DIR = os.environ.get("PAPERSPHERE_DATA_DIR", "data")
+from papersphere import config
+from papersphere.categories import FIELDS, field_of
+from papersphere.ui import page_setup
 
-st.logo(image="images/papersphere-logo-sidebar.png", icon_image='images/papersphere-logo-main.png', size="large")
-
-st.set_page_config(initial_sidebar_state="collapsed")
-
+page_setup()
 st.header("Emerging Trends")
 
-with st.sidebar:
-    st.title("Welcome Vishesh! :material/waving_hand:")
-    st.write("\n")
-    st.page_link("Home.py", label="Home", icon=":material/home:")
-    st.page_link("pages/Explore.py", label="Explore", icon=":material/travel_explore:")
-    st.page_link("pages/Trends.py", label="Trends", icon=":material/chart_data:")
-    st.divider()
-    st.page_link("pages/User.py", label="Your Account", icon=":material/person:")
 
-@st.cache_data
-def readDataset():
-    df = pd.read_csv(os.path.join(DATA_DIR, "research_papers_eda_dataset.csv"))
-
+@st.cache_data(show_spinner="Loading trends data...")
+def load_eda() -> pd.DataFrame:
+    df = pd.read_parquet(config.EDA_PATH)
+    df["field"] = df["primary_category"].map(field_of)
+    df["year"] = pd.to_datetime(df["update_date"], errors="coerce").dt.year
     return df
 
-df = readDataset()
 
-option = st.selectbox(
-    "Research Field",
-    ("Computer Science", "Economics", "Electrical Engineering", "Mathematics", "Physics", "Quantitative Biology", "Quantitative Finance", "Statistics"),
-    index=None
-)
+if not config.EDA_PATH.exists():
+    st.error(f"Missing {config.EDA_PATH}. Run prepare_data.py first.")
+    st.stop()
 
-if option == "Computer Science":
-    # Most researched sub-fields
-    category_counts = df['definition'].value_counts()
-    top_15_categories = category_counts.head(15)
-    top_15_categories = pd.DataFrame(top_15_categories).reset_index()
-    top_15_categories.columns = ["category", "count"]
+df = load_eda()
+option = st.selectbox("Research Field", list(FIELDS), index=None)
 
-    fig = px.pie(top_15_categories, values="count", names="category")
+if option:
+    sub = df[df["field"] == option]
+    st.caption(f"{len(sub):,} papers in {option}")
 
+    top = sub["definition"].value_counts().head(15).rename_axis("sub-field").reset_index(name="count")
     st.subheader("Most researched sub-fields")
+    st.plotly_chart(px.pie(top, values="count", names="sub-field"))
+
+    per_year = sub.dropna(subset=["year"]).groupby(["year", "definition"]).size().reset_index(name="count")
+    leaders = per_year.loc[per_year.groupby("year")["count"].idxmax()]
+    st.subheader("Research landscape: most active sub-field each year")
+    st.plotly_chart(px.bar(leaders, x="year", y="count", color="definition",
+                           hover_data=["definition", "count"]))
+
+    journals = sub[sub["journal_ref"] != "Unavailable"].copy()
+    # journal-ref strings include volume/pages ("Phys. Rev. D 76, 044016 (2007)"); keep the name.
+    journals["journal"] = journals["journal_ref"].str.extract(r"^([^\d(,]+)")[0].str.strip(" .,")
+    top_j = (journals.dropna(subset=["journal"]).groupby("definition")["journal"]
+             .agg(lambda s: s.value_counts().idxmax()).rename("top_journal").reset_index())
+    counts = journals.groupby("definition").size().rename("count").reset_index()
+    top_j = top_j.merge(counts, on="definition").nlargest(15, "count")
+    st.subheader("Most published journal per sub-field")
+    fig = px.bar(top_j, x="count", y="definition", hover_data=["top_journal"], orientation="h",
+                 color_discrete_sequence=["teal"])
+    fig.update_layout(yaxis={"categoryorder": "total ascending"})
     st.plotly_chart(fig)
-
-    df['update_date'] = pd.to_datetime(df['update_date'])
-    df['year'] = df['update_date'].dt.year
-
-    category_per_year_counts = df.groupby(['year', 'categories']).size().reset_index(name='count')
-    most_researched_categories = category_per_year_counts.loc[category_per_year_counts.groupby('year')['count'].idxmax()]
-
-    fig1 = px.bar(most_researched_categories, x="year", y="count", hover_data=["categories", "count"])
-    st.subheader("Research Landscape")
-    st.plotly_chart(fig1)
-
-    filtered_df = df[df['journal-ref'] != 'Unavailable']
-
-    popular_journal_refs_per_category = (
-        filtered_df.groupby('categories')['journal-ref']
-        .value_counts()
-        .reset_index(name='count')
-    )
-
-    journalRef_per_category = popular_journal_refs_per_category.loc[
-        popular_journal_refs_per_category.groupby('categories')['count'].idxmax()
-    ]
-
-    journalRef_per_category.columns = ['categories', 'most_referenced_journal_ref', 'count']
-
-    fig2 = px.bar(journalRef_per_category, x="count", y="categories", hover_data=["most_referenced_journal_ref"], orientation='h', color_discrete_sequence=['teal'])
-    fig2.update_layout(
-        yaxis={'categoryorder':'total ascending'}
-    )
-
-    st.subheader("Most Published Journals")
-    st.plotly_chart(fig2)

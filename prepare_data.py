@@ -1,130 +1,158 @@
-"""Build the PaperSphere data artifacts from the raw arXiv metadata snapshot.
+"""Load the raw arXiv metadata snapshot into PaperSphere's metadata store.
 
 Produces:
-    data/research_papers.csv              (title, abstract, authors)
-    data/research_papers_eda_dataset.csv  (+ categories, definition, journal-ref, update_date)
-    data/tfidf_vectorizer.pkl             (fitted TfidfVectorizer)
-    data/tfidf_matrix.pkl                 (TF-IDF matrix over the abstracts)
+    data/papers.db                    SQLite: title, abstract, authors, ... per paper
+    data/research_papers_eda.parquet  categories / journal / date (Trends page)
+
+By default this ingests the FULL snapshot (~1.7M papers). The file is ~4 GB of
+JSON lines, so it is streamed record by record and written to SQLite in
+batches; it is never held in memory at once.
 
 Usage:
-    # 1. Download the dataset from Kaggle (see README), unzip it, then:
-    uv run python prepare_data.py --input arxiv-metadata-oai-snapshot.json --sample 50000
+    uv run python prepare_data.py --input <path>/arxiv-metadata-oai-snapshot.json
+    # quick dev build on a uniform random subset:
+    uv run python prepare_data.py --input ... --sample 50000
 
-The raw file is ~4 GB / ~1.7M lines (one JSON object per line), so it is read
-as a stream and randomly sub-sampled instead of loaded all at once.
+Next step: `uv run python build_index.py` to embed the papers and build the
+FAISS index.
 """
 
 import argparse
 import json
-import os
-import pickle
 import random
+import re
+import time
+from typing import Iterator
 
 import pandas as pd
-from sklearn.feature_extraction.text import TfidfVectorizer
 
-from recommendation_engine import preprocess_text
+from papersphere import config
+from papersphere.categories import CATEGORY_DEFINITIONS
+from papersphere.store import PaperStore
 
-# Primary arXiv category code -> human-readable name used by the Trends page.
-CATEGORY_DEFINITIONS = {
-    "cs.AI": "Artificial Intelligence", "cs.CL": "Computation and Language",
-    "cs.CV": "Computer Vision and Pattern Recognition", "cs.LG": "Machine Learning",
-    "cs.NE": "Neural and Evolutionary Computing", "cs.RO": "Robotics",
-    "cs.CR": "Cryptography and Security", "cs.DB": "Databases",
-    "cs.DC": "Distributed, Parallel, and Cluster Computing", "cs.DS": "Data Structures and Algorithms",
-    "cs.HC": "Human-Computer Interaction", "cs.IR": "Information Retrieval",
-    "cs.IT": "Information Theory", "cs.SE": "Software Engineering",
-    "cs.SY": "Systems and Control", "cs.NI": "Networking and Internet Architecture",
-    "cs.CY": "Computers and Society", "cs.GT": "Computer Science and Game Theory",
-    "stat.ML": "Machine Learning (Statistics)", "stat.ME": "Methodology",
-    "stat.AP": "Applications", "stat.TH": "Statistics Theory", "stat.CO": "Computation",
-    "math.OC": "Optimization and Control", "math.PR": "Probability",
-    "math.ST": "Statistics Theory", "math.NA": "Numerical Analysis",
-    "math.CO": "Combinatorics", "math.AP": "Analysis of PDEs",
-    "physics.comp-ph": "Computational Physics", "physics.data-an": "Data Analysis, Statistics and Probability",
-    "cond-mat.stat-mech": "Statistical Mechanics", "quant-ph": "Quantum Physics",
-    "astro-ph": "Astrophysics", "hep-th": "High Energy Physics - Theory",
-    "hep-ph": "High Energy Physics - Phenomenology", "gr-qc": "General Relativity and Quantum Cosmology",
-    "q-bio.NC": "Neurons and Cognition", "q-bio.QM": "Quantitative Methods",
-    "q-fin.ST": "Statistical Finance", "q-fin.TR": "Trading and Market Microstructure",
-    "q-fin.PM": "Portfolio Management", "q-fin.CP": "Computational Finance",
-    "econ.EM": "Econometrics", "econ.TH": "Theoretical Economics", "eess.SP": "Signal Processing",
-}
+_WS = re.compile(r"\s+")
 
 
-def stream_sample(path: str, sample_size: int, seed: int = 42) -> list[dict]:
-    """Reservoir-sample `sample_size` records from a JSON-lines file in one pass."""
-    rng = random.Random(seed)
-    reservoir: list[dict] = []
+def iter_records(path: str) -> Iterator[dict]:
     with open(path, "r", encoding="utf-8") as f:
-        for i, line in enumerate(f):
+        for line in f:
             line = line.strip()
             if not line:
                 continue
             try:
-                rec = json.loads(line)
+                yield json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if len(reservoir) < sample_size:
-                reservoir.append(rec)
-            else:
-                j = rng.randint(0, i)
-                if j < sample_size:
-                    reservoir[j] = rec
+
+
+def reservoir_sample(records: Iterator[dict], k: int, seed: int = 42) -> list[dict]:
+    """Uniform random sample of k records in one pass, O(k) memory."""
+    rng = random.Random(seed)
+    reservoir: list[dict] = []
+    for i, rec in enumerate(records):
+        if i < k:
+            reservoir.append(rec)
+        else:
+            j = rng.randint(0, i)
+            if j < k:
+                reservoir[j] = rec
     return reservoir
 
 
+def parse_authors(rec: dict) -> list[str]:
+    """Prefer the structured `authors_parsed` ([last, first, suffix]) field."""
+    parsed = rec.get("authors_parsed")
+    if parsed:
+        names = []
+        for parts in parsed:
+            last, first, suffix = (list(parts) + ["", "", ""])[:3]
+            name = " ".join(p.strip() for p in (first, last, suffix) if p and p.strip())
+            if name:
+                names.append(name)
+        if names:
+            return names
+    raw = _WS.sub(" ", rec.get("authors") or "").strip()
+    return [a.strip() for a in re.split(r",\s*|\s+and\s+", raw) if a.strip()]
+
+
+def clean(rec: dict) -> dict | None:
+    title = _WS.sub(" ", rec.get("title") or "").strip()
+    abstract = _WS.sub(" ", rec.get("abstract") or "").strip()
+    if not title or not abstract:
+        return None
+    return {
+        "arxiv_id": rec.get("id"),
+        "title": title,
+        "abstract": abstract,
+        "authors": parse_authors(rec),
+        "categories": (rec.get("categories") or "").strip(),
+        "journal_ref": rec.get("journal-ref"),
+        "update_date": rec.get("update_date"),
+    }
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build PaperSphere data artifacts.")
+    ap = argparse.ArgumentParser(description="Load arXiv metadata into PaperSphere.")
     ap.add_argument("--input", required=True, help="Path to arxiv-metadata-oai-snapshot.json")
-    ap.add_argument("--sample", type=int, default=50000, help="Number of papers to sample")
-    ap.add_argument("--out-dir", default="data", help="Output directory")
+    ap.add_argument("--sample", type=int, default=0,
+                    help="Reservoir-sample this many papers (0 = full corpus, the default)")
+    ap.add_argument("--batch", type=int, default=20_000, help="SQLite insert batch size")
     args = ap.parse_args()
 
-    os.makedirs(args.out_dir, exist_ok=True)
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    store = PaperStore(config.DB_PATH)
+    store.reset()
 
-    print(f"Sampling {args.sample:,} papers from {args.input} ...")
-    records = stream_sample(args.input, args.sample)
-    df = pd.DataFrame(records)
+    records = iter_records(args.input)
+    if args.sample:
+        print(f"Reservoir-sampling {args.sample:,} papers from {args.input} ...")
+        records = iter(reservoir_sample(records, args.sample))
+    else:
+        print(f"Ingesting the full corpus from {args.input} ...")
 
-    # Drop rows with no abstract or title (needed for search + summaries).
-    df = df.dropna(subset=["title", "abstract"]).reset_index(drop=True)
-    df["title"] = df["title"].str.replace(r"\s+", " ", regex=True).str.strip()
-    df["abstract"] = df["abstract"].str.replace(r"\s+", " ", regex=True).str.strip()
-    print(f"Kept {len(df):,} papers with title + abstract.")
+    t0 = time.time()
+    rowid, skipped, batch = 0, 0, []
+    eda = {"primary_category": [], "categories": [], "journal_ref": [], "update_date": []}
 
-    # --- 1. research_papers.csv (used by the recommender) ---
-    papers = df[["title", "abstract", "authors"]].copy()
-    papers_path = os.path.join(args.out_dir, "research_papers.csv")
-    papers.to_csv(papers_path, index=False)
-    print(f"Wrote {papers_path}")
+    for rec in records:
+        paper = clean(rec)
+        if paper is None:
+            skipped += 1
+            continue
+        batch.append({
+            "rowid": rowid,
+            "arxiv_id": paper["arxiv_id"],
+            "title": paper["title"],
+            "abstract": paper["abstract"],
+            "authors": json.dumps(paper["authors"], ensure_ascii=False),
+            "categories": paper["categories"],
+            "update_date": paper["update_date"],
+        })
+        cats = paper["categories"].split()
+        eda["primary_category"].append(cats[0] if cats else "unknown")
+        eda["categories"].append(paper["categories"])
+        eda["journal_ref"].append(paper["journal_ref"] or "Unavailable")
+        eda["update_date"].append(paper["update_date"])
+        rowid += 1
 
-    # --- 2. research_papers_eda_dataset.csv (used by the Trends page) ---
-    eda = df.copy()
-    eda["journal-ref"] = eda.get("journal-ref").fillna("Unavailable")
-    eda["primary_category"] = eda["categories"].str.split().str[0]
-    eda["definition"] = eda["primary_category"].map(CATEGORY_DEFINITIONS).fillna(
-        eda["primary_category"]
-    )
-    eda_cols = ["title", "categories", "primary_category", "definition",
-                "journal-ref", "update_date"]
-    eda_path = os.path.join(args.out_dir, "research_papers_eda_dataset.csv")
-    eda[eda_cols].to_csv(eda_path, index=False)
-    print(f"Wrote {eda_path}")
+        if len(batch) >= args.batch:
+            store.insert_many(batch)
+            store.commit()
+            batch.clear()
+            print(f"  {rowid:,} papers loaded  ({time.time() - t0:,.0f}s)", flush=True)
 
-    # --- 3 + 4. TF-IDF vectorizer + matrix ---
-    print("Preprocessing abstracts and fitting TF-IDF (this can take a few minutes)...")
-    corpus = papers["abstract"].map(preprocess_text)
-    vectorizer = TfidfVectorizer(max_features=20000)
-    matrix = vectorizer.fit_transform(corpus)
+    if batch:
+        store.insert_many(batch)
+        store.commit()
 
-    with open(os.path.join(args.out_dir, "tfidf_vectorizer.pkl"), "wb") as f:
-        pickle.dump(vectorizer, f)
-    with open(os.path.join(args.out_dir, "tfidf_matrix.pkl"), "wb") as f:
-        pickle.dump(matrix, f)
-    print(f"Wrote tfidf_vectorizer.pkl and tfidf_matrix.pkl  (matrix shape {matrix.shape})")
+    print(f"Loaded {rowid:,} papers into {config.DB_PATH} (skipped {skipped:,} without title/abstract)")
 
-    print("\nDone. All data artifacts are in ./%s" % args.out_dir)
+    df = pd.DataFrame(eda)
+    df["definition"] = df["primary_category"].map(CATEGORY_DEFINITIONS).fillna(df["primary_category"])
+    df["update_date"] = pd.to_datetime(df["update_date"], errors="coerce")
+    df.to_parquet(config.EDA_PATH, index=False)
+    print(f"Wrote {config.EDA_PATH}")
+    print("\nNext: uv run python build_index.py")
 
 
 if __name__ == "__main__":

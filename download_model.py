@@ -1,36 +1,43 @@
-"""Save a BART summarization model to ./local_bart_model so the app runs offline.
+"""Download every model PaperSphere uses, so the app runs offline afterwards.
 
-By default this pulls the pretrained `facebook/bart-large-cnn` (a strong general
-summarizer) and saves it locally. If you have your own fine-tuned checkpoint,
-point --model at it instead, or just copy your checkpoint folder to
-./local_bart_model.
+    uv run python download_model.py            # all models
+    uv run python download_model.py --skip-llm # if you'll use LM Studio/Ollama instead
 
-Usage:
-    uv run python download_model.py
-    uv run python download_model.py --model facebook/bart-base   # smaller/faster
+* BART-large-CNN (Meta)   -> saved to ./local_bart_model   (summaries, chatbot answers)
+* BART-large-MNLI (Meta)  -> Hugging Face cache            (chat intent routing)
+* Sentence-Transformers   -> Hugging Face cache            (BERT embeddings for search)
+* Instruct LLM            -> Hugging Face cache            (key-insight extraction)
 """
 
 import argparse
 
-from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
-
-DEFAULT_MODEL = "facebook/bart-large-cnn"
-OUT_DIR = "local_bart_model"
+from papersphere import config
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default=DEFAULT_MODEL, help="HF model id or local path")
-    ap.add_argument("--out", default=OUT_DIR, help="Where to save the model")
+    ap.add_argument("--summary-model", default="facebook/bart-large-cnn")
+    ap.add_argument("--skip-llm", action="store_true")
     args = ap.parse_args()
 
-    print(f"Downloading {args.model} ...")
-    tokenizer = AutoTokenizer.from_pretrained(args.model)
-    model = AutoModelForSeq2SeqLM.from_pretrained(args.model)
+    from huggingface_hub import snapshot_download
+    from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
-    tokenizer.save_pretrained(args.out)
-    model.save_pretrained(args.out)
-    print(f"Saved to ./{args.out}")
+    print(f"[1/4] {args.summary_model} -> {config.SUMMARY_MODEL}")
+    AutoTokenizer.from_pretrained(args.summary_model).save_pretrained(config.SUMMARY_MODEL)
+    AutoModelForSeq2SeqLM.from_pretrained(args.summary_model).save_pretrained(config.SUMMARY_MODEL)
+
+    print(f"[2/4] {config.INTENT_MODEL}")
+    snapshot_download(config.INTENT_MODEL, allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model"])
+
+    print(f"[3/4] {config.EMBED_MODEL}")
+    from sentence_transformers import SentenceTransformer
+    SentenceTransformer(config.EMBED_MODEL, device="cpu")
+
+    if not args.skip_llm:
+        print(f"[4/4] {config.LLM_MODEL}")
+        snapshot_download(config.LLM_MODEL, allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model"])
+    print("All models downloaded.")
 
 
 if __name__ == "__main__":

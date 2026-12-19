@@ -1,17 +1,8 @@
 import streamlit as st
 
-st.set_page_config(initial_sidebar_state="collapsed")
+from papersphere.ui import page_setup
 
-st.logo(image="images/papersphere-logo-sidebar.png", icon_image='images/papersphere-logo-main.png', size="large")
-
-with st.sidebar:
-    st.title("Welcome Vishesh! :material/waving_hand:")
-    st.write("\n")
-    st.page_link("Home.py", label="Home", icon=":material/home:")
-    st.page_link("pages/Explore.py", label="Explore", icon=":material/travel_explore:")
-    st.page_link("pages/Trends.py", label="Trends", icon=":material/chart_data:")
-    st.divider()
-    st.page_link("pages/User.py", label="Your Account", icon=":material/person:")
+page_setup()
 
 st.title("User Profile")
 st.divider()

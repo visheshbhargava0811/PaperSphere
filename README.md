@@ -1,65 +1,83 @@
-# 🔭 PaperSphere — Research Paper Recommendation using NLP & LLMs
+# 🔭 PaperSphere: Research Paper Recommendation with BERT, BART & LLMs
 
-**PaperSphere** is an AI-powered research assistant that helps you discover and
-explore academic papers more efficiently. Ask a question in plain English and it
-returns the most relevant papers from the arXiv corpus — each with an
-LLM-generated summary and a semantic match score — plus suggested researchers to
-connect with.
+**PaperSphere** is an AI research assistant over the full arXiv corpus
+(~1.7 million papers). It has three parts:
 
-Built with **Streamlit**, **scikit-learn** (TF-IDF semantic search) and a local
-**BART** summarization model. Everything runs locally — **no external API keys
-required**.
+1. **Paper recommendation engine**: semantic search with **BERT sentence
+   embeddings** (Sentence Transformers) and a **FAISS** index over every arXiv
+   abstract.
+2. **Research chatbot**: built on **Meta's BART**. BART-large-MNLI routes each
+   message (find papers / answer a question / find researchers) and
+   BART-large-CNN writes grounded answers, streamed in real time.
+3. **Summarization tool**: condenses a full paper (PDF or arXiv link) with BART
+   map-reduce summarization, then an **LLM** extracts the key insights (problem,
+   approach, key results, limitations).
+
+All of it runs in a multi-page **Streamlit** app, plus a Plotly trends dashboard.
+Every model runs locally, and **no API keys are needed**.
 
 ---
 
 ## 🎬 Demo
 
-![PaperSphere demo — ask a question and get ranked papers with summaries](images/demo.gif)
-
-*Ask a natural-language question → PaperSphere ranks arXiv papers by semantic
-similarity and summarizes each match.*
-
----
-
-## ✨ Features
-
-- **Semantic search** — understands a natural-language query and ranks ~50k arXiv
-  papers by cosine similarity over TF-IDF abstract embeddings.
-- **LLM summaries** — a local BART model condenses each recommended paper into a
-  one-line summary.
-- **Intent routing** — classifies whether you're looking for *papers* or
-  *researchers/professors* and responds accordingly.
-- **Trends dashboard** — interactive Plotly charts of the research landscape
-  (top sub-fields, most-published journals, activity over time).
-- **Chat-style UI** — a clean Streamlit multi-page interface.
+![PaperSphere demo](images/demo.gif)
 
 ---
 
 ## 🧠 How it works
 
+### Offline: build the index once
+
 ```
-        user query
-            │
-            ▼
-   ┌──────────────────┐      keyword match: papers / professors / unknown
-   │ classify_intent  │──────────────────────────────────────────────┐
-   └──────────────────┘                                               │
-            │ papers                                                   │
-            ▼                                                          ▼
-   ┌──────────────────┐   ┌──────────────────┐            "please clarify"
-   │  preprocess_text │   │  BART simplify   │  (lowercase, stopword removal,
-   │  (NLTK)          │   │  query           │   lemmatization)
-   └──────────────────┘   └──────────────────┘
-            │                                                          
-            ▼                                                          
-   ┌──────────────────┐   ┌──────────────────┐   ┌──────────────────┐
-   │ TF-IDF transform │──▶│ cosine similarity│──▶│ top-N papers +   │
-   │  (query vector)  │   │  vs. paper matrix│   │ BART summaries   │
-   └──────────────────┘   └──────────────────┘   └──────────────────┘
+arxiv-metadata-oai-snapshot.json (~4 GB, ~1.7M JSON lines)
+        │  prepare_data.py: stream line by line, clean, parse authors
+        ▼
+data/papers.db  (SQLite: title, abstract, authors, ...; rowid == vector id)
+        │  build_index.py: "title. abstract" → BERT sentence embedding
+        │  (all-MiniLM-L6-v2, 384-d, L2-normalised), checkpointed per 10k papers
+        ▼
+data/papers.faiss  (IndexFlatIP = exact cosine, or IVF-PQ = compressed)
 ```
 
-The **same** `preprocess_text` pipeline is used both to build the TF-IDF matrix
-offline and to vectorize live queries, so similarity scores stay consistent.
+### Online: per chat message
+
+```
+message ──▶ BART-large-MNLI zero-shot intent
+              │
+   ┌──────────┼─────────────────────┬────────────────────────┐
+   ▼ papers                ▼ question                  ▼ researchers
+ embed query → FAISS     retrieve top papers →       retrieve top 40 papers →
+ top-5 → BART one-line   pick question-relevant      rank authors by summed
+ summaries (cached)      sentences (BERT cosine,     similarity of their papers
+                         ≤ BART's 1024-token input)
+                         → BART streams the answer
+                           + cites source papers
+```
+
+### Summarization tool
+
+```
+arXiv link / PDF ─▶ pypdf text (references dropped)
+                 ─▶ sentence-aligned chunks of ≤ 900 BART tokens
+                 ─▶ BART summarizes each chunk (map) → summarize the summaries (reduce)
+                 ─▶ LLM reads the section summaries → Problem / Approach / Key results / Limitations
+```
+
+---
+
+## ✨ Design decisions
+
+| Decision | Why |
+| --- | --- |
+| **BERT sentence embeddings** instead of TF-IDF | Titles and abstracts describe the same idea in different words ("LLM" vs "large language model"); dense embeddings match meaning, not exact tokens. `evaluate.py` measures the gap. |
+| **all-MiniLM-L6-v2** as the default encoder | A 6-layer BERT (MiniLM-distilled) trained with contrastive learning on 1B+ sentence pairs. It's small enough to embed all ~1.7M abstracts on a laptop. Set `PAPERSPHERE_EMBED_MODEL=sentence-transformers/allenai-specter` for SciBERT-based embeddings (768-d, slower). |
+| **FAISS** `IndexFlatIP` by default | Vectors are normalised, so inner product = cosine. Exact search over 1.7M × 384 floats (~2.6 GB) is fast on CPU. `--index ivfpq` compresses to ~0.1 GB with approximate search. |
+| **SQLite for metadata** | 1.7M abstracts in pandas would need several GB of RAM. SQLite returns just the top-k rows by id, and also caches BART summaries. |
+| **Streamed, checkpointed ingestion** | The 4 GB snapshot is never loaded whole. Embeddings go to a memory-mapped file with a progress marker, so an interrupted run resumes. |
+| **BART-MNLI zero-shot routing** | Classifies intent without training data, so "Which **research**ers…" is routed correctly. Keyword routing is still available (`PAPERSPHERE_INTENT=keyword`). |
+| **Retrieve → select → generate** for chat answers | bart-large-cnn is a summarizer, not an instruction follower. Picking only the sentences closest to the question keeps the answer on topic and grounded in real papers. |
+| **Map-reduce summarization** | BART reads at most 1024 tokens. A full paper is chunked, summarized per chunk, then summarized again. |
+| **Pluggable LLM** for key insights | A local Hugging Face instruct model by default (Qwen2.5-1.5B-Instruct), or any OpenAI-compatible server (LM Studio, Ollama, vLLM). |
 
 ---
 
@@ -67,22 +85,30 @@ offline and to vectorize live queries, so similarity scores stay consistent.
 
 ```
 PaperSphere/
-├── Home.py                    # Landing page; loads data + model into session_state
-├── recommendation_engine.py   # Core NLP: preprocessing, TF-IDF search, BART summaries
+├── Home.py                     # Landing page
 ├── pages/
-│   ├── Explore.py             # Chat UI → paper / professor recommendations
-│   ├── Trends.py              # Plotly EDA dashboards
-│   └── User.py                # User profile page
-├── prepare_data.py            # Builds the data artifacts from the raw arXiv snapshot
-├── download_model.py          # Saves the BART summarizer to ./local_bart_model
-├── fetch_data.py              # Downloads the arXiv dataset from Kaggle (kagglehub)
-├── images/                    # Logos and assets
-├── pyproject.toml             # uv-managed dependencies (Python ≥ 3.13)
-└── README.md
+│   ├── Explore.py              # Research chatbot: papers, answers, researchers
+│   ├── Summarize.py            # Summarization tool (BART + LLM key insights)
+│   ├── Trends.py               # Plotly dashboards per research field
+│   └── User.py                 # Profile page
+├── src/papersphere/
+│   ├── config.py               # All settings (env-overridable)
+│   ├── store.py                # SQLite metadata store + summary cache
+│   ├── search.py               # BERT embeddings + FAISS semantic search, author ranking
+│   ├── intent.py               # BART-MNLI zero-shot / keyword intent routing
+│   ├── chat.py                 # Evidence selection + streamed BART answers
+│   ├── summarizer.py           # BART summaries, chunking, map-reduce
+│   ├── insights.py             # LLM key-insight extraction (HF or OpenAI-compatible)
+│   ├── paper_fetch.py          # arXiv PDF download + text extraction
+│   ├── resources.py            # Cached model/index loading for Streamlit
+│   └── ui.py / categories.py
+├── fetch_data.py               # Download the arXiv snapshot from Kaggle
+├── prepare_data.py             # Snapshot → SQLite + trends table
+├── build_index.py              # Embeddings → FAISS index
+├── download_model.py           # Download all models for offline use
+├── evaluate.py                 # TF-IDF vs BERT retrieval benchmark
+└── tests/                      # pytest suite (fake + tiny real models)
 ```
-
-> `data/`, `local_bart_model/`, `.venv/` and `.env` are git-ignored — they are
-> large or secret and regenerated locally (see setup below).
 
 ---
 
@@ -90,97 +116,68 @@ PaperSphere/
 
 | Layer | Tools |
 | --- | --- |
+| Semantic search | Sentence Transformers (BERT), FAISS |
+| Chatbot | Meta BART-large-MNLI (intent), BART-large-CNN (answers) |
+| Summarization | BART-large-CNN (map-reduce) + LLM (Qwen2.5-Instruct / any OpenAI-compatible) |
+| Models runtime | Hugging Face Transformers, PyTorch (MPS / CUDA / CPU auto-detect) |
+| Data | arXiv metadata (Kaggle), SQLite, Parquet, pypdf |
 | UI | Streamlit, Plotly |
-| Semantic search | scikit-learn `TfidfVectorizer` + cosine similarity |
-| NLP preprocessing | NLTK (stopwords, tokenizer, WordNet lemmatizer) |
-| Summarization | Hugging Face Transformers — `facebook/bart-large-cnn` (local) |
-| Compute | PyTorch (auto-detects Apple Silicon **MPS** / CUDA / CPU) |
-| Packaging | uv |
+| Packaging / tests | uv, pytest |
 
 ---
 
-## 📊 Dataset
-
-The [arXiv metadata dataset](https://www.kaggle.com/datasets/Cornell-University/arxiv)
-from Cornell University (~1.7M papers, updated weekly). PaperSphere reservoir-samples
-a manageable subset (50k by default) to build the search index.
-
----
-
-## 🚀 Setup (macOS / Apple Silicon)
-
-### 1. Install dependencies
+## 🚀 Setup
 
 ```bash
-uv sync
+uv sync                                  # 1. dependencies
+uv run python download_model.py          # 2. all models (~5 GB); add --skip-llm if using LM Studio
+
+# 3. data: put KAGGLE_API_TOKEN='...' in .env, then
+uv run python fetch_data.py              #    prints the dataset path
+uv run python prepare_data.py --input "<path>/arxiv-metadata-oai-snapshot.json"
+uv run python build_index.py             # 4. embed all papers + build FAISS (prints rate and ETA)
+
+uv run streamlit run Home.py             # 5. run
 ```
 
-### 2. Provide the data + model artifacts
+Embedding the full corpus is the slow step. It runs on Apple Silicon (MPS) or a
+CUDA GPU when available, prints throughput and time remaining, and resumes if
+interrupted. For a quick dev build, use a random subset:
+`prepare_data.py --sample 50000`.
 
-These are **not committed** (large / regenerated). Build them in three steps:
+Optional benchmark and tests:
 
 ```bash
-# a) Download the arXiv dataset from Kaggle.
-#    Put your Kaggle API token in a .env file:  KAGGLE_API_TOKEN='KGAT_xxx'
-uv run python fetch_data.py          # prints the local dataset path
-
-# b) Build research_papers.csv, the EDA csv, and the TF-IDF pickles
-uv run python prepare_data.py \
-    --input "<path-from-step-a>/arxiv-metadata-oai-snapshot.json" \
-    --sample 50000
-
-# c) Save the BART summarization model locally
-uv run python download_model.py
-```
-
-This produces:
-
-```
-data/research_papers.csv
-data/research_papers_eda_dataset.csv
-data/tfidf_vectorizer.pkl
-data/tfidf_matrix.pkl
-local_bart_model/
-```
-
-NLTK corpora (`stopwords`, `wordnet`, `punkt`, `punkt_tab`) download automatically
-on first run.
-
-### 3. Run the app
-
-```bash
-uv run streamlit run Home.py
+uv run python evaluate.py      # TF-IDF vs BERT: Recall@1/5/10, MRR@10 → data/eval_results.json
+uv run pytest
 ```
 
 ---
 
-## 🔧 Environment variables
-
-PaperSphere uses **no external API keys at runtime** — every model runs locally.
-A Kaggle token is only needed to *download the dataset*. The runtime env vars are
-optional overrides:
+## 🔧 Configuration (env vars)
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `KAGGLE_API_TOKEN` | — | Kaggle token, used only by `fetch_data.py` |
-| `PAPERSPHERE_DATA_DIR` | `data` | Location of the CSV + pickle artifacts |
-| `PAPERSPHERE_MODEL_PATH` | `./local_bart_model` | Path to the local BART model |
-| `PAPERSPHERE_DEVICE` | auto | Force `cpu`, `mps`, or `cuda` |
-
-> Keep your `.env` private — it's git-ignored by default.
+| `PAPERSPHERE_DATA_DIR` | `data` | SQLite, FAISS, parquet artifacts |
+| `PAPERSPHERE_EMBED_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Search encoder (rebuild the index after changing) |
+| `PAPERSPHERE_MODEL_PATH` | `./local_bart_model` | BART-large-CNN location |
+| `PAPERSPHERE_INTENT_MODEL` | `facebook/bart-large-mnli` | Zero-shot intent model |
+| `PAPERSPHERE_INTENT` | `zero-shot` | `keyword` to skip loading BART-MNLI (saves ~1.6 GB RAM) |
+| `PAPERSPHERE_LLM_BACKEND` | `hf` | `openai` for LM Studio / Ollama / vLLM / OpenAI |
+| `PAPERSPHERE_LLM_MODEL` | `Qwen/Qwen2.5-1.5B-Instruct` | LLM for key insights |
+| `PAPERSPHERE_LLM_BASE_URL` | `http://localhost:1234/v1` | OpenAI-compatible endpoint (LM Studio default) |
+| `PAPERSPHERE_LLM_API_KEY` | `not-needed` | Only for hosted endpoints |
+| `PAPERSPHERE_DEVICE` | auto | Force `cpu`, `mps` or `cuda` |
+| `KAGGLE_API_TOKEN` | — | Only for `fetch_data.py` |
 
 ---
 
-## 💬 Example queries
+## 💬 Example messages
 
-Each query should contain a routing keyword (*paper, research, find, recommend*
-for papers; *professor, researcher, expert, mentor* for people):
-
-- "Recommend research papers on quantum computing and machine learning"
-- "Find papers about deep learning for computer vision"
-- "I'm looking for research on graph neural networks"
-- "Which researchers work on natural language processing?"
-- "Recommend articles on black holes and general relativity"
+- "Recommend papers on graph neural networks for drug discovery" → **papers**
+- "How does contrastive learning work?" → **answer** with source papers
+- "Which researchers work on quantum error correction?" → **researchers**
+- Summarize page: `https://arxiv.org/abs/1706.03762` → summary + key insights
 
 ---
 
