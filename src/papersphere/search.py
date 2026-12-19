@@ -78,8 +78,12 @@ class SemanticSearcher:
              index_path: Path = config.INDEX_PATH,
              meta_path: Path = config.INDEX_META_PATH,
              expected_model: str = config.EMBED_MODEL) -> "SemanticSearcher":
+        import sys
+
         import faiss
 
+        if sys.platform == "darwin":
+            faiss.omp_set_num_threads(1)  # see papersphere/__init__.py
         meta = IndexMeta.load(meta_path)
         if meta.model != expected_model:
             raise RuntimeError(

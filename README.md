@@ -1,7 +1,9 @@
 # 🔭 PaperSphere: Research Paper Recommendation with BERT, BART & LLMs
 
-**PaperSphere** is an AI research assistant over the full arXiv corpus
-(~1.7 million papers). It has three parts:
+**PaperSphere** is an AI research assistant over the arXiv corpus. The pipeline
+ingests the full arXiv metadata dump (~1.7 million papers); the demo below runs
+on a 20,000-paper random sample (see [Corpus size](#-corpus-size)). It has three
+parts:
 
 1. **Paper recommendation engine**: semantic search with **BERT sentence
    embeddings** (Sentence Transformers) and a **FAISS** index over every arXiv
@@ -21,6 +23,25 @@ Every model runs locally, and **no API keys are needed**.
 ## 🎬 Demo
 
 ![PaperSphere demo](images/demo.gif)
+
+---
+
+## 📊 Results: BERT embeddings vs TF-IDF
+
+Known-item retrieval benchmark (`evaluate.py`): each query is a paper's **title**,
+the documents are **abstracts only**, and the one correct answer is that paper's
+abstract. 1,000 queries against 20,000 abstracts:
+
+| Method | Recall@1 | Recall@5 | Recall@10 | MRR@10 |
+| --- | --- | --- | --- | --- |
+| TF-IDF (sklearn, sublinear tf) | 0.797 | 0.917 | 0.943 | 0.848 |
+| **BERT embeddings** (all-MiniLM-L6-v2) | **0.842** | **0.938** | **0.957** | **0.884** |
+
+BERT embeddings cut rank-1 misses from 20.3% to 15.8%, **about 22% fewer
+misses**. Titles share many exact words with their abstracts, which favors
+TF-IDF, so this setup likely *understates* the gap for natural-language queries.
+Single seed (7), 20k-paper sample; numbers will be lower on the full corpus
+(more distractors).
 
 ---
 
@@ -140,10 +161,20 @@ uv run python build_index.py             # 4. embed all papers + build FAISS (pr
 uv run streamlit run Home.py             # 5. run
 ```
 
-Embedding the full corpus is the slow step. It runs on Apple Silicon (MPS) or a
-CUDA GPU when available, prints throughput and time remaining, and resumes if
-interrupted. For a quick dev build, use a random subset:
-`prepare_data.py --sample 50000`.
+### 📦 Corpus size
+
+The demo index is built on a **20,000-paper uniform random sample**:
+
+```bash
+uv run python prepare_data.py --input "<path>/arxiv-metadata-oai-snapshot.json" --sample 20000
+```
+
+Leaving out `--sample` ingests the **full ~1.7M-paper corpus**. The code path is
+the same; only time and disk change. On a MacBook Air (M-series, MPS) the 20k
+build took 5–10 minutes end to end, and embedding scales linearly, so the full
+corpus is roughly 85× that: several hours. `build_index.py` prints throughput
+and time remaining, checkpoints every 10k papers, and resumes if interrupted.
+At full size, the flat index is ~2.6 GB; `--index ivfpq` shrinks it to ~0.1 GB.
 
 Optional benchmark and tests:
 
@@ -151,6 +182,14 @@ Optional benchmark and tests:
 uv run python evaluate.py      # TF-IDF vs BERT: Recall@1/5/10, MRR@10 → data/eval_results.json
 uv run pytest
 ```
+
+### macOS note
+
+`faiss-cpu`, `torch` and `scikit-learn` each ship their own OpenMP runtime
+(`libomp.dylib`). With two loaded in one process, macOS segfaults on the first
+FAISS search. `papersphere/__init__.py` sets `KMP_DUPLICATE_LIB_OK=TRUE` and
+single-threaded OpenMP on macOS before anything else loads, so this is handled
+automatically.
 
 ---
 
